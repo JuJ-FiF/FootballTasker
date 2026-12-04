@@ -474,31 +474,58 @@ class FootballTasksApp:
         saved = self.store.load_credentials() or {}
         email = ft.TextField(label="SpielerPlus-E-Mail", value=saved.get("email", ""), keyboard_type=ft.KeyboardType.EMAIL)
         password = ft.TextField(label="Passwort", password=True, can_reveal_password=True)
+        team = ft.Dropdown(label="SpielerPlus-Team", options=[], visible=False)
+        status = ft.Text()
+        pending = {"credentials": None, "teams": None}
 
         def test_and_save(_):
             if not email.value.strip() or not password.value:
                 self.message("Bitte E-Mail und Passwort eingeben.", error=True)
                 return
             credentials = {"email": email.value.strip(), "password": password.value}
+            if pending["credentials"] == credentials and pending["teams"] is not None:
+                selected = next((item for item in pending["teams"] if item["id"] == team.value), None)
+                if len(pending["teams"]) > 1 and not selected:
+                    self.message("Bitte zuerst das richtige SpielerPlus-Team auswählen.", error=True)
+                    return
+                if selected:
+                    credentials.update(team_id=selected["id"], team_name=selected["name"])
+                self.store.save_credentials(credentials)
+                self.presence_loaded = False
+                self.presence_attempted = False
+                self.manual_presence_selection = None
+                self.presence_opponent = None
+                self.presence_home_away = None
+                self.presence_status = "Login erfolgreich. Zugangsdaten und Team gespeichert; Anwesenheit kann jetzt geladen werden."
+                self.presence_status_error = False
+                self.close_dialog()
+                self.message("SpielerPlus-Login erfolgreich. Zugangsdaten und Team wurden gespeichert.")
+                self.render()
+                return
             self.presence_status = "SpielerPlus-Login wird geprüft …"
             self.presence_status_error = False
             self.message("SpielerPlus-Login wird geprüft …")
+            status.value = "Anmeldung wird geprüft …"
+            self.page.update()
             self.render()
 
             async def check():
                 try:
-                    await asyncio.to_thread(test_playerplus_login, credentials)
-                    self.store.save_credentials(credentials)
-                    self.presence_loaded = False
-                    self.presence_attempted = False
-                    self.manual_presence_selection = None
-                    self.presence_opponent = None
-                    self.presence_home_away = None
-                    self.presence_status = "Login erfolgreich. Zugangsdaten gespeichert; Anwesenheit kann jetzt geladen werden."
-                    self.presence_status_error = False
-                    self.close_dialog()
-                    self.message("SpielerPlus-Login erfolgreich. Zugangsdaten wurden gespeichert.")
-                    self.render()
+                    teams = await asyncio.to_thread(test_playerplus_login, credentials)
+                    if len(teams) > 1:
+                        pending.update(credentials=credentials, teams=teams)
+                        team.options = [ft.dropdown.Option(item["id"], item["name"]) for item in teams]
+                        team.value = next((item["id"] for item in teams if item["id"] == str(saved.get("team_id", ""))), None)
+                        team.visible = True
+                        status.value = "Login erfolgreich. Bitte das Team auswählen, für das die Anwesenheit geladen werden soll."
+                        status.color = ft.Colors.PRIMARY
+                        self.page.update()
+                    elif len(teams) == 1:
+                        pending.update(credentials=credentials, teams=teams)
+                        team.value = teams[0]["id"]
+                        test_and_save(None)
+                    else:
+                        raise ValueError("Login erfolgreich, aber SpielerPlus hat keine Team-Auswahl geliefert.")
                 except Exception as error:
                     self.log(f"SpielerPlus-Test fehlgeschlagen: {error}")
                     self.presence_attempted = True
@@ -506,6 +533,8 @@ class FootballTasksApp:
                     self.manual_presence_selection = set()
                     self.presence_status = f"SpielerPlus-Login fehlgeschlagen: {error}"
                     self.presence_status_error = True
+                    status.value = f"Login/Team-Auswahl fehlgeschlagen: {error}"
+                    status.color = ft.Colors.ERROR
                     self.message(self.presence_status, error=True)
                     self.render()
             self.page.run_task(check)
@@ -513,7 +542,7 @@ class FootballTasksApp:
         dialog = ft.AlertDialog(
             modal=True,
             title=ft.Text("SpielerPlus einrichten"),
-            content=ft.Column([email, password], tight=True, spacing=12),
+            content=ft.Column([email, password, team, status], tight=True, spacing=12, width=420),
             actions=[
                 ft.TextButton("Abbrechen", on_click=lambda _: self.close_dialog()),
                 ft.FilledButton("Testen und speichern", icon=ft.Icons.SYNC, on_click=test_and_save),

@@ -32,12 +32,12 @@ def fetch_presence_with_opponent(credentials: dict) -> tuple[set[str], str | Non
     with requests.Session() as session:
         response = _playerplus_login(session, credentials)
         soup = BeautifulSoup(response.text, "html.parser")
-        team = soup.find("a", class_="list-item-link")
-        match = re.search(r"[?&]id=(\d+)", team.get("href", "")) if team else None
-        if not match:
-            raise ValueError("Nach der Anmeldung wurde kein Team gefunden.")
+        teams = _extract_teams(soup)
+        team = _choose_team(teams, credentials)
+        if not team:
+            raise ValueError("Nach der Anmeldung wurde kein Team gefunden. Bitte SpielerPlus-Team auswählen.")
 
-        switch_url = urljoin(response.url, f"/site/switch-user?id={match.group(1)}")
+        switch_url = urljoin(response.url, f"/site/switch-user?id={team['id']}")
         response = session.get(
             switch_url,
             headers=_request_headers(referer=response.url),
@@ -82,6 +82,51 @@ def fetch_presence_with_opponent(credentials: dict) -> tuple[set[str], str | Non
         return present, opponent or None, home_away
 
 
+def _extract_teams(soup) -> list[dict[str, str]]:
+    """Liest Teams aus der Team-Auswahl nach dem SpielerPlus-Login."""
+    teams_by_id = {}
+    for link in soup.select('a[href*="switch-user"]'):
+        match = re.search(r"[?&]id=(\d+)", link.get("href", ""))
+        if not match:
+            continue
+        name = " ".join(link.get_text(" ", strip=True).split())
+        if not name:
+            for text in link.find_all_next(string=True, limit=8):
+                candidate = " ".join(str(text).split())
+                if candidate:
+                    name = candidate
+                    break
+        if not name:
+            parent = link.parent
+            for _ in range(3):
+                if not parent or getattr(parent, "name", None) in {"body", "html"}:
+                    break
+                name = " ".join(parent.get_text(" ", strip=True).split())
+                if name:
+                    break
+                parent = parent.parent
+        team_id = match.group(1)
+        if name and (team_id not in teams_by_id or len(name) < len(teams_by_id[team_id]["name"])):
+            teams_by_id[team_id] = {"id": team_id, "name": name}
+    return list(teams_by_id.values())
+
+
+def _choose_team(teams: list[dict[str, str]], credentials: dict) -> dict[str, str] | None:
+    """Wählt das gespeicherte Team eindeutig über ID oder Namen aus."""
+    team_id = str(credentials.get("team_id", ""))
+    team_name = " ".join(str(credentials.get("team_name", "")).split()).casefold()
+    if team_id:
+        selected = next((team for team in teams if team["id"] == team_id), None)
+        if selected:
+            return selected
+    if team_name:
+        selected = next((team for team in teams if " ".join(team["name"].split()).casefold() == team_name), None)
+        if selected:
+            return selected
+        raise ValueError(f"Das gespeicherte SpielerPlus-Team „{credentials.get('team_name')}“ wurde nicht gefunden. Bitte Login erneut testen und Team auswählen.")
+    return teams[0] if len(teams) == 1 else None
+
+
 def _request_headers(referer: str, ajax: bool = False) -> dict[str, str]:
     """Ergänzt Browser- und Sitzungsheader für Folgeanfragen."""
     origin = urlsplit(referer)
@@ -124,25 +169,89 @@ def _playerplus_login(session, credentials: dict):
 
     form = csrf.find_parent("form")
     login_url = urljoin(response.url, form.get("action")) if form and form.get("action") else response.url
+    inputs = form.select("input[name]") if form else soup.select("input[name]")
+    username = next(
+        (field for field in inputs if field.get("name", "").casefold() in {"username", "email", "loginform[email]"}),
+        next((field for field in inputs if field.get("type", "").casefold() == "email"), None),
+    )
+    password = next(
+        (field for field in inputs if field.get("type", "").casefold() == "password"),
+        next((field for field in inputs if "password" in field.get("name", "").casefold()), None),
+    )
+    if not username or not password:
+        fields = ", ".join(field.get("name", "") for field in inputs if field.get("name"))
+        raise ValueError(f"SpielerPlus-Loginformular nicht erkannt. Gefundene Felder: {fields or 'keine'}.")
+    form_data = {
+        field.get("name"): field.get("value", "")
+        for field in inputs
+        if field.get("type", "").casefold() == "hidden" and field.get("name")
+    }
+    form_data[csrf.get("name", "_csrf")] = csrf.get("value", "")
+    form_data[username["name"]] = credentials["email"]
+    form_data[password["name"]] = credentials["password"]
     response = session.post(
         login_url,
         headers=_request_headers(referer=response.url),
         timeout=20,
-        data={
-            "_csrf": csrf.get("value", ""),
-            "LoginForm[email]": credentials["email"],
-            "LoginForm[password]": credentials["password"],
-        },
+        data=form_data,
     )
     _raise_for_status(response, "Absenden der Anmeldung")
     if "site/login" in response.url:
-        raise ValueError("SpielerPlus-Login fehlgeschlagen. E-Mail und Passwort prüfen.")
+        details = _login_failure_details(response, credentials)
+        raise ValueError(f"SpielerPlus hat die Anmeldung nicht bestätigt. {details}")
     return response
 
 
-def test_playerplus_login(credentials: dict) -> None:
-    """Prüft nur den Login, unabhängig davon, ob ein kommendes Spiel existiert."""
+def _login_failure_details(response, credentials: dict) -> str:
+    """Liefert sichere, begrenzte Hinweise aus der Login-Antwort ohne Formwerte."""
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(response.text, "html.parser")
+    for element in soup(["script", "style", "noscript"]):
+        element.decompose()
+
+    messages = []
+    selectors = (
+        ".help-block", ".errorMessage", ".error-message", ".invalid-feedback",
+        ".alert-danger", ".alert-error", ".flash-error", ".form-error",
+        ".validation-summary-errors", "[role=alert]",
+    )
+    for element in soup.select(", ".join(selectors)):
+        message = " ".join(element.get_text(" ", strip=True).split())
+        if message and message not in messages:
+            messages.append(message)
+
+    email = str(credentials.get("email", "")).strip()
+    password = str(credentials.get("password", ""))
+    safe_messages = []
+    for message in messages:
+        if email:
+            message = re.sub(re.escape(email), "[E-Mail ausgeblendet]", message, flags=re.IGNORECASE)
+        if password:
+            message = message.replace(password, "[Passwort ausgeblendet]")
+        safe_messages.append(message)
+    server_message = " | ".join(safe_messages[:3])[:360]
+    form_fields = []
+    for field in soup.select("form input[name]"):
+        name = field.get("name", "")
+        if name and name not in form_fields:
+            form_fields.append(name)
+    path = urlsplit(response.url).path or "/"
+    details = f"Antwort: HTTP {response.status_code}, Ziel {path}."
+    if server_message:
+        details += f" SpielerPlus meldet: {server_message}"
+    else:
+        details += " SpielerPlus lieferte keine erkennbare Fehlermeldung."
+    if form_fields:
+        details += f" Login-Formularfelder: {', '.join(form_fields[:8])}."
+    return details
+
+
+def test_playerplus_login(credentials: dict) -> list[dict[str, str]]:
+    """Prüft den Login und gibt die auswählbaren Teams zurück."""
     import requests
+    from bs4 import BeautifulSoup
 
     with requests.Session() as session:
-        _playerplus_login(session, credentials)
+        response = _playerplus_login(session, credentials)
+        return _extract_teams(BeautifulSoup(response.text, "html.parser"))
